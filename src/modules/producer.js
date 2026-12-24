@@ -157,23 +157,36 @@ class Producer {
   }
 
   /**
-   * `promise`, rejected with the RPC timeout error if `deadline` passes first.
+   * When an RPC request must have its reply: its own timeout or the default one, from now. `Number()`,
+   * since callers also pass the timeout as a string. On the `performance.now()` clock, which a change of
+   * the system time does not move.
    * @private
-   * @param {Promise<T>} promise
-   * @param {number|null} deadline epoch ms; null means no limit
+   * @param {object} options
+   * @return {number|null} `performance.now()` ms; null means no limit
+   */
+  _rpcDeadline(options) {
+    const timeout = options.rpc ? Number(options.timeout || this._connection.config.rpcTimeout || 0) : 0;
+    return timeout > 0 ? performance.now() + timeout : null;
+  }
+
+  /**
+   * The result of `action`, or the RPC timeout error if `deadline` passes first. Once it has passed,
+   * `action` does not run: a late RPC must not connect or publish.
+   * @private
+   * @param {() => Promise<T>} action
+   * @param {number|null} deadline `performance.now()` ms; null means no limit
    * @return {Promise<T>}
    * @template T
    */
-  _beforeDeadline(promise, deadline) {
+  async _beforeDeadline(action, deadline) {
     if (deadline === null) {
-      return promise;
+      return await action();
     }
-    return utils.withTimeout(
-      promise,
-      Math.max(deadline - Date.now(), 0),
-      'an RPC reply',
-      () => new Error(ERRORS.TIMEOUT),
-    );
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      throw new Error(ERRORS.TIMEOUT);
+    }
+    return await utils.withTimeout(action(), remaining, 'an RPC reply', () => new Error(ERRORS.TIMEOUT));
   }
 
   async publishOrSendToQueue(queue, msg, options) {
@@ -203,9 +216,10 @@ class Producer {
    * @param  {string} queue   the queue to send `msg` on
    * @param  {any} msg     string, object, number.. anything bufferable/serializable
    * @param  {object} options contain rpc property (if true, enable rpc for this message)
+   * @param  {number|null} [deadline] when to give up on the reply, `performance.now()` ms; null means no limit
    * @return {Promise}         Resolves when message is correctly sent, or when response is received when rpc is enabled
    */
-  async checkRpc(queue, msg, options) {
+  async checkRpc(queue, msg, options, deadline = this._rpcDeadline(options)) {
     // messages are persistent
     options.persistent = true;
 
@@ -213,17 +227,13 @@ class Producer {
       return await this.publishOrSendToQueue(queue, msg, options);
     }
 
-    // Given timeout or the default one, covering the reply consumer setup too. `Number()`, since
-    // callers also pass it as a string.
-    const timeout = Number(options.timeout || this._connection.config.rpcTimeout || 0);
-    const deadline = timeout > 0 ? Date.now() + timeout : null;
     // generates a correlationId (random uuid) so we know which callback to execute on received response
     options.correlationId = utils.getCorrelationId(options);
     // reply to us if you receive this message!
     options.replyTo = DIRECT_REPLY_TO;
     const { correlationId } = options;
 
-    const channel = await this._beforeDeadline(this._getReplyChannel(), deadline);
+    const channel = await this._beforeDeadline(() => this._getReplyChannel(), deadline);
 
     // All replies share one consumer, so a correlation ID already pending would be answered with
     // the other request's reply.
@@ -240,7 +250,7 @@ class Producer {
     this._rpcRequests.set(correlationId, request);
     try {
       this._publishOn(channel, queue, msg, options);
-      return await this._beforeDeadline(request.promise, deadline);
+      return await this._beforeDeadline(() => request.promise, deadline);
     } finally {
       if (this._rpcRequests.get(correlationId) === request) {
         this._rpcRequests.delete(correlationId);
@@ -279,10 +289,12 @@ class Producer {
       message = { ...msg };
     }
 
-    return await this._sendToQueue(queue, message, settings, 0);
+    // One deadline for the whole RPC: connecting, every retry and the reply. Without it, an RPC would
+    // retry forever while the broker is unreachable (`producerMaxRetries: -1`), whatever its timeout.
+    return await this._sendToQueue(queue, message, settings, 0, this._rpcDeadline(settings));
   }
 
-  async _sendToQueue(queue, message, settings, currentRetryNumber) {
+  async _sendToQueue(queue, message, settings, currentRetryNumber, deadline) {
     // undefined can't be serialized/buffered :p
     if (!message) {
       // eslint-disable-next-line no-param-reassign
@@ -301,7 +313,7 @@ class Producer {
     }
     try {
       // Make sure we have an initialized connection before triggering the hook.
-      await this._connection.getConnection();
+      await this._beforeDeadline(() => this._connection.getConnection(), deadline);
       await this.hooks.trigger(this, ProducerHooks.beforeProduce, {
         queue,
         message,
@@ -310,7 +322,7 @@ class Producer {
         currentRetry: currentRetryNumber,
       });
 
-      const result = await this.checkRpc(queue, parsedMessage, settings);
+      const result = await this.checkRpc(queue, parsedMessage, settings, deadline);
 
       await this.hooks.trigger(this, ProducerHooks.afterProduce, {
         queue,
@@ -343,8 +355,13 @@ class Producer {
         error,
         params: { queue, message },
       });
-      await utils.timeoutPromise(this._connection.config.timeout);
-      return await this._sendToQueue(queue, message, settings, currentRetryNumber + 1);
+      // The wait ends at the deadline at the latest. An RPC that waited until then is over: its next attempt
+      // only reports the timeout to the hooks. The clock can't tell, since a timer may fire a moment early.
+      const delay = this._connection.config.timeout;
+      const remaining = deadline === null ? Infinity : Math.max(deadline - performance.now(), 0);
+      await utils.timeoutPromise(Math.min(delay, remaining));
+      const nextDeadline = remaining <= delay ? 0 : deadline;
+      return await this._sendToQueue(queue, message, settings, currentRetryNumber + 1, nextDeadline);
     }
   }
 
