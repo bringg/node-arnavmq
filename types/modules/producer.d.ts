@@ -44,7 +44,7 @@ declare class Producer {
    * @param queue the queue to send `msg` on
    * @param msg string, object, number.. anything bufferable/serializable
    * @param options contain rpc property (if true, enable rpc for this message)
-   * @param deadline when to give up on the reply, epoch ms; `null` = no limit
+   * @param deadline when to give up on the reply, `performance.now()` ms; `null` = no limit
    * @return When `options.rpc` is true, resolves with the parsed RPC response body once it
    *   arrives; otherwise resolves with whether the message was sent.
    */
@@ -81,13 +81,13 @@ declare class Producer {
   private _consumeReplies(channel: amqp.Channel): Promise<void>;
   /** Delivery callback of the Direct Reply-to consumer; ignores `null` (a broker cancel). Internal. */
   private _onReply(msg: amqp.Message | null): void;
-  /** When an RPC request must have its reply, epoch ms; `null` = no limit, or not an RPC. Internal. */
+  /** When an RPC request must have its reply, `performance.now()` ms; `null` = no limit, or not an RPC. Internal. */
   private _rpcDeadline(options: ProduceOptions): number | null;
   /**
-   * `promise`, rejected with the RPC timeout error if `deadline` (epoch ms; `null` = no limit) passes
-   * first. Internal.
+   * The result of `action`, or the RPC timeout error if `deadline` (`performance.now()` ms; `null` = no limit) passes
+   * first. `action` does not run once it has passed. Internal.
    */
-  private _beforeDeadline<T>(promise: Promise<T>, deadline: number | null): Promise<T>;
+  private _beforeDeadline<T>(action: () => Promise<T>, deadline: number | null): Promise<T>;
   /**
    * Publishes `msg` on `channel`, through the default exchange or to `queue` as an exchange with
    * `options.routingKey`. Internal.

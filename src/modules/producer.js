@@ -158,35 +158,35 @@ class Producer {
 
   /**
    * When an RPC request must have its reply: its own timeout or the default one, from now. `Number()`,
-   * since callers also pass the timeout as a string.
+   * since callers also pass the timeout as a string. On the `performance.now()` clock, which a change of
+   * the system time does not move.
    * @private
    * @param {object} options
-   * @return {number|null} epoch ms; null means no limit
+   * @return {number|null} `performance.now()` ms; null means no limit
    */
   _rpcDeadline(options) {
     const timeout = options.rpc ? Number(options.timeout || this._connection.config.rpcTimeout || 0) : 0;
-    return timeout > 0 ? Date.now() + timeout : null;
+    return timeout > 0 ? performance.now() + timeout : null;
   }
 
   /**
-   * `promise`, rejected with the RPC timeout error if `deadline` passes first.
+   * The result of `action`, or the RPC timeout error if `deadline` passes first. Once it has passed,
+   * `action` does not run: a late RPC must not connect or publish.
    * @private
-   * @param {Promise<T>} promise
-   * @param {number|null} deadline epoch ms; null means no limit
+   * @param {() => Promise<T>} action
+   * @param {number|null} deadline `performance.now()` ms; null means no limit
    * @return {Promise<T>}
    * @template T
    */
-  _beforeDeadline(promise, deadline) {
+  async _beforeDeadline(action, deadline) {
     if (deadline === null) {
-      return promise;
+      return await action();
     }
-    // Already late: fail even if `promise` is settled, so nothing is published after the deadline.
-    const remaining = deadline - Date.now();
+    const remaining = deadline - performance.now();
     if (remaining <= 0) {
-      promise.catch(() => {});
-      return Promise.reject(new Error(ERRORS.TIMEOUT));
+      throw new Error(ERRORS.TIMEOUT);
     }
-    return utils.withTimeout(promise, remaining, 'an RPC reply', () => new Error(ERRORS.TIMEOUT));
+    return await utils.withTimeout(action(), remaining, 'an RPC reply', () => new Error(ERRORS.TIMEOUT));
   }
 
   async publishOrSendToQueue(queue, msg, options) {
@@ -216,7 +216,7 @@ class Producer {
    * @param  {string} queue   the queue to send `msg` on
    * @param  {any} msg     string, object, number.. anything bufferable/serializable
    * @param  {object} options contain rpc property (if true, enable rpc for this message)
-   * @param  {number|null} [deadline] when to give up on the reply, epoch ms; null means no limit
+   * @param  {number|null} [deadline] when to give up on the reply, `performance.now()` ms; null means no limit
    * @return {Promise}         Resolves when message is correctly sent, or when response is received when rpc is enabled
    */
   async checkRpc(queue, msg, options, deadline = this._rpcDeadline(options)) {
@@ -233,7 +233,7 @@ class Producer {
     options.replyTo = DIRECT_REPLY_TO;
     const { correlationId } = options;
 
-    const channel = await this._beforeDeadline(this._getReplyChannel(), deadline);
+    const channel = await this._beforeDeadline(() => this._getReplyChannel(), deadline);
 
     // All replies share one consumer, so a correlation ID already pending would be answered with
     // the other request's reply.
@@ -250,7 +250,7 @@ class Producer {
     this._rpcRequests.set(correlationId, request);
     try {
       this._publishOn(channel, queue, msg, options);
-      return await this._beforeDeadline(request.promise, deadline);
+      return await this._beforeDeadline(() => request.promise, deadline);
     } finally {
       if (this._rpcRequests.get(correlationId) === request) {
         this._rpcRequests.delete(correlationId);
@@ -313,7 +313,7 @@ class Producer {
     }
     try {
       // Make sure we have an initialized connection before triggering the hook.
-      await this._beforeDeadline(this._connection.getConnection(), deadline);
+      await this._beforeDeadline(() => this._connection.getConnection(), deadline);
       await this.hooks.trigger(this, ProducerHooks.beforeProduce, {
         queue,
         message,
@@ -357,7 +357,9 @@ class Producer {
       });
       // Never past the deadline: the next attempt then ends in the timeout, and reports it to the hooks.
       const delay = this._connection.config.timeout;
-      await utils.timeoutPromise(deadline === null ? delay : Math.min(delay, Math.max(deadline - Date.now(), 0)));
+      await utils.timeoutPromise(
+        deadline === null ? delay : Math.min(delay, Math.max(deadline - performance.now(), 0)),
+      );
       return await this._sendToQueue(queue, message, settings, currentRetryNumber + 1, deadline);
     }
   }

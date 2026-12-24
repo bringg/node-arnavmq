@@ -1047,6 +1047,34 @@ describe('graceful shutdown', () => {
       assert.strictEqual(shouldRetry, false);
     });
 
+    it('does not connect again once the deadline has passed', async () => {
+      // one failed attempt, then a wait for the next one that is longer than the RPC timeout
+      const connection = createFakeConnection(createFakeChannel(), { producerMaxRetries: -1, timeout: 1000 });
+      connection.getConnection = sinon.stub().rejects(new Error('connect ECONNREFUSED'));
+      const producer = new Producer(connection);
+
+      await assert.rejects(() => producer.publish('shutdown:late', 'payload', { rpc: true, timeout: 50 }), {
+        message: 'Timeout reached',
+      });
+
+      sinon.assert.calledOnce(connection.getConnection);
+    });
+
+    it('keeps the timeout when the system clock stands still', async () => {
+      const clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+      try {
+        const connection = createFakeConnection(createFakeChannel(), { producerMaxRetries: -1 });
+        connection.getConnection = sinon.stub().rejects(new Error('connect ECONNREFUSED'));
+        const producer = new Producer(connection);
+
+        await assert.rejects(() => producer.publish('shutdown:clock', 'payload', { rpc: true, timeout: 50 }), {
+          message: 'Timeout reached',
+        });
+      } finally {
+        clock.restore();
+      }
+    });
+
     it('ends in "Timeout reached" when connecting never completes', async () => {
       const connection = createFakeConnection(createFakeChannel());
       connection.getConnection = sinon.stub().returns(new Promise(() => {}));
