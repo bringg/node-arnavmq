@@ -355,12 +355,13 @@ class Producer {
         error,
         params: { queue, message },
       });
-      // Never past the deadline: the next attempt then ends in the timeout, and reports it to the hooks.
+      // The wait ends at the deadline at the latest. An RPC that waited until then is over: its next attempt
+      // only reports the timeout to the hooks. The clock can't tell, since a timer may fire a moment early.
       const delay = this._connection.config.timeout;
-      await utils.timeoutPromise(
-        deadline === null ? delay : Math.min(delay, Math.max(deadline - performance.now(), 0)),
-      );
-      return await this._sendToQueue(queue, message, settings, currentRetryNumber + 1, deadline);
+      const remaining = deadline === null ? Infinity : Math.max(deadline - performance.now(), 0);
+      await utils.timeoutPromise(Math.min(delay, remaining));
+      const nextDeadline = remaining <= delay ? 0 : deadline;
+      return await this._sendToQueue(queue, message, settings, currentRetryNumber + 1, nextDeadline);
     }
   }
 
