@@ -94,7 +94,7 @@ arnavmq.publish('queue:name', { message: 'content' }, { rpc: true, timeout: 1000
 });
 ```
 
-The optional `timeout` option results in a rejection when no answer has been received after the given amount of milliseconds.
+The optional `timeout` option results in a rejection when no answer has been received after the given amount of milliseconds. It covers the whole call: connecting to RabbitMQ, retries and the reply.
 When '0' is given, there will be no timeout for this call.
 This value will overwrite the default timeout set in the config in `rpcTimeout`.
 

@@ -1029,6 +1029,46 @@ describe('graceful shutdown', () => {
       assert.strictEqual(producer._rpcRequests.size, 0);
     });
 
+    it('ends in "Timeout reached" while the broker is unreachable, even with unlimited retries', async () => {
+      const connection = createFakeConnection(createFakeChannel(), { producerMaxRetries: -1 });
+      connection.getConnection = sinon.stub().rejects(new Error('connect ECONNREFUSED'));
+      const producer = new Producer(connection);
+      const afterProduce = sinon.spy();
+      producer.hooks.afterProduce(afterProduce);
+
+      await assert.rejects(() => producer.publish('shutdown:broker-down', 'payload', { rpc: true, timeout: 50 }), {
+        message: 'Timeout reached',
+      });
+
+      assert(connection.getConnection.callCount > 1, 'it retried until the deadline');
+      // the last attempt tells the hooks that the call is over
+      const { error, shouldRetry } = afterProduce.lastCall.args[0];
+      assert.strictEqual(error.message, 'Timeout reached');
+      assert.strictEqual(shouldRetry, false);
+    });
+
+    it('ends in "Timeout reached" when connecting never completes', async () => {
+      const connection = createFakeConnection(createFakeChannel());
+      connection.getConnection = sinon.stub().returns(new Promise(() => {}));
+      const producer = new Producer(connection);
+
+      await assert.rejects(() => producer.publish('shutdown:connect-hangs', 'payload', { rpc: true, timeout: 50 }), {
+        message: 'Timeout reached',
+      });
+    });
+
+    it('does not limit a message that is not an RPC: it is sent once the broker is back', async () => {
+      const channel = createFakeChannel();
+      const connection = createFakeConnection(channel, { producerMaxRetries: -1, rpcTimeout: 20 });
+      connection.getConnection = sinon.stub().rejects(new Error('connect ECONNREFUSED'));
+      connection.getConnection.onCall(6).resolves({});
+      const producer = new Producer(connection);
+
+      await producer.publish('shutdown:not-rpc', 'payload', { timeout: 20 });
+
+      sinon.assert.calledOnce(channel.sendToQueue);
+    });
+
     it('does not remember a failed consume: the next RPC tries again', async () => {
       const channel = createFakeChannel();
       channel.consume.onFirstCall().rejects(new Error('consume failed'));

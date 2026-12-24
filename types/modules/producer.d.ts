@@ -18,7 +18,7 @@ interface ProduceOptions extends amqp.Options.Publish {
    * `replyTo` is set to `amq.rabbitmq.reply-to`. A caller-supplied `correlationId` must be unique among the process's pending RPC requests; a duplicate is rejected.
    */
   rpc?: boolean;
-  /** Timeout in milliseconds for producing RPC request and waiting for the response, including setting up the reply consumer. Does not affect non-rpc requests. */
+  /** Timeout in milliseconds for producing RPC request and waiting for the response, including connecting, retries and setting up the reply consumer. Does not affect non-rpc requests. */
   timeout?: number;
 }
 
@@ -44,10 +44,16 @@ declare class Producer {
    * @param queue the queue to send `msg` on
    * @param msg string, object, number.. anything bufferable/serializable
    * @param options contain rpc property (if true, enable rpc for this message)
+   * @param deadline when to give up on the reply, epoch ms; `null` = no limit
    * @return When `options.rpc` is true, resolves with the parsed RPC response body once it
    *   arrives; otherwise resolves with whether the message was sent.
    */
-  private checkRpc(queue: string, msg: Buffer, options: ProduceOptions): Promise<boolean | unknown>;
+  private checkRpc(
+    queue: string,
+    msg: Buffer,
+    options: ProduceOptions,
+    deadline?: number | null,
+  ): Promise<boolean | unknown>;
   /**
    * @deprecated Use publish instead
    * Ensure channel exists and send message using `checkRpc`
@@ -65,6 +71,7 @@ declare class Producer {
     message: unknown,
     settings: ProduceOptions,
     currentRetryNumber: number,
+    deadline: number | null,
   ): Promise<unknown>;
 
   private _shouldRetry(error: Error | ProducerError, currentRetryNumber: number): boolean;
@@ -74,6 +81,8 @@ declare class Producer {
   private _consumeReplies(channel: amqp.Channel): Promise<void>;
   /** Delivery callback of the Direct Reply-to consumer; ignores `null` (a broker cancel). Internal. */
   private _onReply(msg: amqp.Message | null): void;
+  /** When an RPC request must have its reply, epoch ms; `null` = no limit, or not an RPC. Internal. */
+  private _rpcDeadline(options: ProduceOptions): number | null;
   /**
    * `promise`, rejected with the RPC timeout error if `deadline` (epoch ms; `null` = no limit) passes
    * first. Internal.
